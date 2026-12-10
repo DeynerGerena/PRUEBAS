@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clasificador de Ropa</title>
+<style>
+  :root { --bg:#fafafa; --fg:#1a1a1a; --card:#fff; --ac:#2563eb; --mut:#6b7280; --bd:#e5e7eb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111; --fg:#f3f3f3; --card:#1c1c1c; --ac:#60a5fa; --mut:#9ca3af; --bd:#333; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; font-family:system-ui,sans-serif; background:var(--bg); color:var(--fg); max-width:480px; margin-inline:auto; }
+  h1 { font-size:1.3rem; margin:0 0 4px; }
+  p.sub { margin:0 0 16px; color:var(--mut); font-size:.9rem; }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:14px; margin-bottom:12px; }
+  label.btn { display:block; width:100%; padding:12px; border-radius:10px; background:var(--ac); color:#fff; font-size:1rem; text-align:center; cursor:pointer; }
+  input[type=file] { display:none; }
+  #vista { display:flex; gap:12px; align-items:center; margin-top:12px; }
+  canvas { width:112px; height:112px; image-rendering:pixelated; background:#000; border-radius:8px; }
+  #res { font-size:1.25rem; font-weight:600; }
+  .bar { display:flex; align-items:center; gap:8px; font-size:.8rem; margin:3px 0; }
+  .bar span.n { width:90px; color:var(--mut); }
+  .bar div { height:8px; background:var(--ac); border-radius:4px; min-width:1px; }
+  .ctl { font-size:.85rem; color:var(--mut); display:flex; gap:8px; margin-top:10px; align-items:center; }
+  .ctl input[type=range] { flex:1; }
+  small { color:var(--mut); display:block; margin-top:8px; font-size:.78rem; }
+</style>
+</head>
+<body>
+<h1>Clasificador de ropa</h1>
+<p class="sub">Red neuronal densa · Fashion MNIST · 10 categorías</p>
+
+<div class="card">
+  <label class="btn">Tomar foto / elegir imagen
+    <input type="file" id="archivo" accept="image/*">
+  </label>
+  <label class="ctl"><input type="checkbox" id="suav" checked> Suavizar con kernel gaussiano 3×3</label>
+  <label class="ctl">Sensibilidad <input type="range" id="sens" min="0.4" max="1.6" step="0.1" value="1"></label>
+  <div id="vista">
+    <canvas id="c28" width="28" height="28"></canvas>
+    <div><div id="res">—</div><div id="conf" style="color:var(--mut);font-size:.85rem"></div></div>
+  </div>
+  <small>Lo que ve la red (28×28) está a la izquierda. Mejor: prenda plana, fondo liso, buena luz, sin sombras.</small>
+</div>
+<div class="card" id="barras"></div>
+
+<script src="weights.js"></script>
+<script>
+const M = MODELO;
+const relu = v => v.map(x => Math.max(0, x));
+function dense(x, W, b) {
+  const m = b.length, out = b.slice();
+  for (let i = 0; i < x.length; i++) {
+    const xi = x[i]; if (xi === 0) continue;
+    const row = W[i];
+    for (let j = 0; j < m; j++) out[j] += xi * row[j];
+  }
+  return out;
+}
+function softmax(z) {
+  const mx = Math.max(...z), e = z.map(v => Math.exp(v - mx)), s = e.reduce((a, b) => a + b, 0);
+  return e.map(v => v / s);
+}
+function predecir(px) {
+  const h1 = relu(dense(px, M.W1, M.b1));
+  const h2 = relu(dense(h1, M.W2, M.b2));
+  return softmax(dense(h2, M.W3, M.b3));
+}
+
+// ==PURE== preprocesamiento (funciones sin DOM)
+// 1) Kernel gaussiano 3x3 [1 2 1; 2 4 2; 1 2 1]/16 (quita ruido y textura)
+function blur3(g, w, h) {
+  const K = [1,2,1,2,4,2,1,2,1], o = new Float32Array(g.length);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0, k = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const yy = Math.min(h-1, Math.max(0, y+dy)), xx = Math.min(w-1, Math.max(0, x+dx));
+      s += g[yy*w+xx] * K[k++];
+    }
+    o[y*w+x] = s / 16;
+  }
+  return o;
+}
+// 2) Nivel del fondo = mediana del borde de la imagen
+function nivelFondo(g, w, h) {
+  const b = [];
+  for (let x = 0; x < w; x++) { b.push(g[x], g[(h-1)*w+x]); }
+  for (let y = 0; y < h; y++) { b.push(g[y*w], g[y*w+w-1]); }
+  b.sort((a, c) => a - c);
+  return b[b.length >> 1];
+}
+// 3) Umbral de Otsu sobre valores 0-1
+function otsu(v) {
+  const H = new Array(256).fill(0);
+  v.forEach(x => H[Math.min(255, Math.floor(x*255))]++);
+  const T = v.length; let sum = 0; for (let i = 0; i < 256; i++) sum += i*H[i];
+  let sB = 0, wB = 0, best = 0, thr = 0;
+  for (let i = 0; i < 256; i++) {
+    wB += H[i]; if (!wB) continue;
+    const wF = T - wB; if (!wF) break;
+    sB += i*H[i];
+    const d = sB/wB - (sum-sB)/wF, between = wB*wF*d*d;
+    if (between > best) { best = between; thr = i; }
+  }
+  return thr / 255;
+}
+// 4) Remuestreo por promedio de área (evita aliasing al reducir)
+function reducir(a, w, h, nw, nh) {
+  const o = new Float32Array(nw*nh), sx = w/nw, sy = h/nh;
+  for (let oy = 0; oy < nh; oy++) for (let ox = 0; ox < nw; ox++) {
+    const x0 = ox*sx, x1 = x0+sx, y0 = oy*sy, y1 = y0+sy;
+    let s = 0, wt = 0;
+    for (let y = Math.floor(y0); y < Math.min(h, Math.ceil(y1)); y++) {
+      const fy = Math.min(y+1, y1) - Math.max(y, y0);
+      for (let x = Math.floor(x0); x < Math.min(w, Math.ceil(x1)); x++) {
+        const f = fy * (Math.min(x+1, x1) - Math.max(x, x0));
+        s += a[y*w+x]*f; wt += f;
+      }
+    }
+    o[oy*nw+ox] = wt ? s/wt : 0;
+  }
+  return o;
+}
+// Pipeline completo: gris (w*h, 0-1) -> 784 valores estilo Fashion MNIST
+function aFashionMNIST(g, w, h, suavizar, sens) {
+  if (suavizar) g = blur3(g, w, h);
+  const bg = nivelFondo(g, w, h);
+  // distancia al fondo (sirve con fondo claro u oscuro)
+  let v = Float32Array.from(g, x => Math.abs(x - bg));
+  // estirar contraste con el percentil 99
+  const ord = Array.from(v).sort((a, b) => a - b), p99 = Math.max(ord[Math.floor(ord.length*0.99)], 0.05);
+  v = v.map(x => Math.min(1, x / p99));
+  // máscara del objeto y caja que lo contiene
+  const thr = Math.min(0.9, otsu(v) * sens);
+  const fil = new Array(h).fill(0), col = new Array(w).fill(0);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (v[y*w+x] > thr) { fil[y]++; col[x]++; }
+  const ok = (a, i) => a[i] >= 2;
+  let y0 = fil.findIndex((_, i) => ok(fil, i)), y1 = h-1 - [...fil].reverse().findIndex((_, i) => ok([...fil].reverse(), i));
+  let x0 = col.findIndex((_, i) => ok(col, i)), x1 = w-1 - [...col].reverse().findIndex((_, i) => ok([...col].reverse(), i));
+  if (y0 < 0 || x0 < 0 || y1 <= y0 || x1 <= x0) { y0 = 0; x0 = 0; y1 = h-1; x1 = w-1; }
+  const mx = Math.round((x1-x0)*0.04), my = Math.round((y1-y0)*0.04);
+  x0 = Math.max(0, x0-mx); x1 = Math.min(w-1, x1+mx); y0 = Math.max(0, y0-my); y1 = Math.min(h-1, y1+my);
+  const cw = x1-x0+1, ch = y1-y0+1, rec = new Float32Array(cw*ch);
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+    const val = v[(y0+y)*w + x0+x];
+    rec[y*cw+x] = val < thr*0.4 ? 0 : val;       // limpiar ruido del fondo
+  }
+  // ajustar al lado largo = 28 (como Fashion MNIST) y centrar
+  const s = 28 / Math.max(cw, ch), nw = Math.max(1, Math.round(cw*s)), nh = Math.max(1, Math.round(ch*s));
+  const peq = reducir(rec, cw, ch, nw, nh), out = new Float32Array(784);
+  const ox = (28-nw) >> 1, oy = (28-nh) >> 1;
+  let mxv = 0; peq.forEach(x => { if (x > mxv) mxv = x; });
+  for (let y = 0; y < nh; y++) for (let x = 0; x < nw; x++) out[(oy+y)*28+ox+x] = mxv ? peq[y*nw+x]/mxv : 0;
+  return out;
+}
+// ==/PURE==
+
+const c28 = document.getElementById("c28"), ctx = c28.getContext("2d");
+let imgActual = null;
+function procesar() {
+  if (!imgActual) return;
+  const S = 160, s = Math.min(1, S / Math.max(imgActual.width, imgActual.height)) || 1;
+  const sc = S / Math.max(imgActual.width, imgActual.height);
+  const w = Math.round(imgActual.width*sc), h = Math.round(imgActual.height*sc);
+  const t = document.createElement("canvas"); t.width = w; t.height = h;
+  const tc = t.getContext("2d", { willReadFrequently: true });
+  tc.imageSmoothingQuality = "high"; tc.drawImage(imgActual, 0, 0, w, h);
+  const d = tc.getImageData(0, 0, w, h).data, g = new Float32Array(w*h);
+  for (let i = 0; i < w*h; i++) g[i] = (0.299*d[i*4] + 0.587*d[i*4+1] + 0.114*d[i*4+2]) / 255;
+  const px = aFashionMNIST(g, w, h, document.getElementById("suav").checked, +document.getElementById("sens").value);
+  const im = ctx.createImageData(28, 28);
+  for (let i = 0; i < 784; i++) { const v = px[i]*255; im.data.set([v, v, v, 255], i*4); }
+  ctx.putImageData(im, 0, 0);
+  mostrar(predecir(Array.from(px)));
+}
+function mostrar(p) {
+  const k = p.indexOf(Math.max(...p));
+  document.getElementById("res").textContent = M.clases[k];
+  document.getElementById("conf").textContent = (p[k]*100).toFixed(1) + "% de confianza";
+  document.getElementById("barras").innerHTML = p.map((v, i) =>
+    `<div class="bar"><span class="n">${M.clases[i]}</span><div style="width:${v*60}%"></div><span>${(v*100).toFixed(0)}%</span></div>`).join("");
+}
+document.getElementById("archivo").addEventListener("change", e => {
+  const f = e.target.files[0]; if (!f) return;
+  const img = new Image();
+  img.onload = () => { imgActual = img; procesar(); };
+  img.src = URL.createObjectURL(f);
+});
+document.getElementById("suav").addEventListener("change", procesar);
+document.getElementById("sens").addEventListener("input", procesar);
+</script>
+</body>
+</html>
